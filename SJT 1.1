@@ -19,6 +19,31 @@ COLORS = {
     "PAUSED": "#f1c40f"
 }
 
+# Text colour for each background, chosen for contrast (WCAG large text needs 3:1; see
+# tests/test_format.py). Dark text on the bright green and yellow, white on orange and blue.
+# (status word, big clock, seconds line)
+DARK, WHITE = "#111111", "#ffffff"
+TEXT_ON = {
+    State.IDLE: (WHITE, "#00ff00", WHITE),
+    State.LOADING: (WHITE, WHITE, WHITE),
+    State.RUNNING: (DARK, DARK, DARK),
+    State.UNLOADING: (WHITE, WHITE, WHITE),
+    "PAUSED": (DARK, DARK, DARK),
+}
+
+def format_clock(seconds):
+    """Big display text: M:SS.s under an hour, H:MM:SS.s after (e.g. 0:07.3, 45:00.0, 1:05:00.0)."""
+    tenths = int(round(seconds * 10))
+    h, rem = divmod(tenths, 36000)
+    m, rem = divmod(rem, 600)
+    sec = f"{rem // 10:02d}.{rem % 10}"
+    return f"{h}:{m:02d}:{sec}" if h else f"{m}:{sec}"
+
+def format_seconds(seconds):
+    """Small display text: total seconds, same rounding as the clock."""
+    tenths = int(round(seconds * 10))
+    return f"{tenths // 10}.{tenths % 10} s"
+
 class BatchEngine:
     def __init__(self, serial_list=None):
         self.state = State.IDLE
@@ -125,13 +150,19 @@ class BatchApp:
         self.root.wait_window(setup.top)
         
         self.engine = BatchEngine(setup.result)
-        self.root.deiconify() # Show main window
-        
-        self.last_input_time = 0
-        self.debounce_ms = 300 
-        
+
+        # Separate debounce clocks so a P press never swallows the next Space
+        self.last_input_time = {"advance": 0, "pause": 0}
+        self.debounce_ms = 300
+        self.records = {}   # tree item id -> record tuple of strings (keeps '001' intact)
+        self.next_seq = 0   # order rows were logged in, for chronological copy/export
+
         self.root.title("BatchTracker v2.1 - Queue Manager")
-        self.root.geometry("900x850")
+        # Fit the window on screen and place it near the top, so the bottom buttons are reachable
+        h = min(850, self.root.winfo_screenheight() - 80)
+        x = max(0, (self.root.winfo_screenwidth() - 900) // 2)
+        self.root.geometry(f"900x{h}+{x}+20")
+        self.root.deiconify() # Show main window
         self.root.configure(bg="#1a1a1a")
         
         self._build_ui()
@@ -145,7 +176,7 @@ class BatchApp:
         self.tree.bind("<Control-c>", self._copy_selection)
 
     def _safe_advance(self, event=None):
-        if event and not self._is_debounced(): return
+        if event and not self._is_debounced("advance"): return
         if self.engine.is_paused: return
         if self.engine.current_serial == "COMPLETE":
             messagebox.showinfo("Job Done", "All serials in queue processed.")
@@ -153,7 +184,9 @@ class BatchApp:
 
         result = self.engine.advance()
         if result:
-            self.tree.insert("", 0, values=result)
+            iid = self.tree.insert("", 0, values=result)
+            self.records[iid] = (self.next_seq, result)
+            self.next_seq += 1
             self._update_serial_display()
             
             if self.auto_start.get() and self.engine.current_serial != "COMPLETE":
@@ -167,7 +200,7 @@ class BatchApp:
         self.lbl_queue_count.config(text=f"Queue Remaining: {count}")
 
     def _safe_pause(self, event=None):
-        if event and not self._is_debounced(): return
+        if event and not self._is_debounced("pause"): return
         self.engine.toggle_pause()
         self._update_ui_state()
 
@@ -179,8 +212,10 @@ class BatchApp:
         self.lbl_status = tk.Label(self.display, text="READY", font=("Arial", 32, "bold"), fg="white", bg=COLORS[State.IDLE])
         self.lbl_status.pack(pady=(15, 0))
         
-        self.lbl_timer = tk.Label(self.display, text="0.0", font=("Courier", 90, "bold"), fg="#00ff00", bg=COLORS[State.IDLE])
-        self.lbl_timer.pack(pady=5)
+        self.lbl_timer = tk.Label(self.display, text=format_clock(0), font=("Courier", 90, "bold"), fg="#00ff00", bg=COLORS[State.IDLE])
+        self.lbl_timer.pack(pady=(5, 0))
+        self.lbl_seconds = tk.Label(self.display, text=format_seconds(0), font=("Courier", 22, "bold"), fg="white", bg=COLORS[State.IDLE])
+        self.lbl_seconds.pack(pady=(0, 12))
 
         # Serial / Queue Bar
         ctrl_bar = tk.Frame(self.root, bg="#1a1a1a")
@@ -201,42 +236,51 @@ class BatchApp:
         for i, h in enumerate(["Serial #", "Load (s)", "Run (s)", "Unload (s)", "Total (s)"], 1):
             self.tree.heading(i, text=h)
             self.tree.column(i, anchor="center", width=120)
-        self.tree.pack(fill="both", expand=True, padx=20, pady=10)
 
-        # Bottom Buttons
+        # Bottom Buttons (packed before the table so a short window shrinks the table, not these)
         btn_frame = tk.Frame(self.root, bg="#1a1a1a")
-        btn_frame.pack(fill="x", pady=15)
+        btn_frame.pack(side="bottom", fill="x", pady=15)
+        self.tree.pack(fill="both", expand=True, padx=20, pady=10)
         tk.Button(btn_frame, text="⏸ PAUSE (P)", command=self._safe_pause, bg="#f39c12", fg="white", width=12).pack(side="left", padx=20)
         tk.Button(btn_frame, text="EXPORT CSV", command=self._export, bg="#2e6da4", fg="white", width=12).pack(side="right", padx=20)
 
-    def _is_debounced(self):
-        current_time = time.monotonic() * 1000 
-        if current_time - self.last_input_time > self.debounce_ms:
-            self.last_input_time = current_time
+    def _is_debounced(self, action):
+        current_time = time.monotonic() * 1000
+        if current_time - self.last_input_time[action] > self.debounce_ms:
+            self.last_input_time[action] = current_time
             return True
         return False
 
     def _update_ui_state(self):
         state, is_paused = self.engine.state, self.engine.is_paused
-        color = COLORS["PAUSED"] if is_paused else COLORS[state]
+        key = "PAUSED" if is_paused else state
+        color = COLORS[key]
+        status_fg, timer_fg, seconds_fg = TEXT_ON[key]
         status_text = "PAUSED" if is_paused else (state.name if state != State.IDLE else "READY")
         self.display.configure(bg=color)
-        self.lbl_status.configure(text=status_text, bg=color)
-        self.lbl_timer.configure(bg=color)
+        self.lbl_status.configure(text=status_text, bg=color, fg=status_fg)
+        self.lbl_timer.configure(bg=color, fg=timer_fg)
+        self.lbl_seconds.configure(bg=color, fg=seconds_fg)
 
     def _tick(self):
-        self.lbl_timer.configure(text=f"{self.engine.get_elapsed():.1f}")
+        elapsed = self.engine.get_elapsed()
+        self.lbl_timer.configure(text=format_clock(elapsed))
+        self.lbl_seconds.configure(text=format_seconds(elapsed))
         self.root.after(50, self._tick)
 
     def _copy_selection(self, event=None):
         selected = self.tree.selection()
         if not selected: return
-        rows = [self.tree.item(i)["values"] for i in selected]
+        rows = self._rows_chronological(selected)
         self.root.clipboard_clear()
         self.root.clipboard_append("\n".join(["\t".join(str(v) for v in r) for r in rows]))
 
+    def _rows_chronological(self, item_ids):
+        # Oldest first (001, 002, 003) whatever order the rows were selected or shown in
+        return [rec for _, rec in sorted(self.records[i] for i in item_ids)]
+
     def _export(self):
-        rows = [self.tree.item(i)["values"] for i in self.tree.get_children()]
+        rows = self._rows_chronological(self.tree.get_children())
         try:
             with open("production_log.csv", "w", newline="") as f:
                 csv.writer(f).writerow(["Serial", "Load", "Run", "Unload", "Total"])
